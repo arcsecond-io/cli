@@ -14,7 +14,7 @@ from arcsecond.api.config import ArcsecondConfig
 from arcsecond.errors import ArcsecondError
 from arcsecond.options import basic_options
 
-from . import stack
+from . import preflight, stack
 from .disks import offer_disks
 from .local import (
     LOCAL_API_NAME,
@@ -304,7 +304,10 @@ def logs(directory, service, follow, tail):
 def update(directory):
     """Bring the installation up to date: rewrite docker-compose.yml from this
     CLI, add what .env lacks, download the latest images, and restart what
-    changed. A docker-compose.yml that differed is kept aside as a backup;
+    changed. Before restarting, the new release checks the database: if it
+    would not start on it, the update stops there, Arcsecond keeps running as
+    it was, and a report is saved to send to Arcsecond.
+    A docker-compose.yml that differed is kept aside as a backup;
     local changes belong in docker-compose.override.yml, which is left alone.
 
     Update the CLI itself first, so that the compose file it writes is the
@@ -330,6 +333,9 @@ def update(directory):
 
     click.echo("\nDownloading the latest images:")
     _streamed(install, "docker compose pull", "pull")
+    # Before anything restarts: a release that would refuse this database
+    # stops the update here, with the running installation left as it was.
+    preflight.check_migration_history(install)
     click.echo("\nRestarting what changed:")
     _streamed(install, "docker compose up", "up", "-d", "--remove-orphans")
     _wait_and_report(install)

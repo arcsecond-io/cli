@@ -7,7 +7,7 @@ import pytest
 from click.testing import CliRunner
 
 from arcsecond.api.config import API_NAME_ENV_VAR, ArcsecondConfig
-from arcsecond.hosting import lifecycle, local, stack
+from arcsecond.hosting import lifecycle, local, preflight, stack
 from arcsecond.imagesources import autostart
 from arcsecond.imagesources import commands as cameras
 
@@ -33,13 +33,26 @@ def install(tmp_path, monkeypatch):
             echo("progress line")
         return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
 
+    captured = []
+
+    def compose(install, *args, timeout=None):
+        # The update's check of the new release: a database the release accepts.
+        captured.append(tuple(args))
+        out = (
+            "At release 7.4, with the expected schema: 357 rows would be replaced by 50.\n"
+            if "run" in args
+            else ""
+        )
+        return subprocess.CompletedProcess(list(args), 0, stdout=out, stderr="")
+
     monkeypatch.setattr(stack, "ensure_docker", lambda: "2.29.1")
     monkeypatch.setattr(stack, "compose_streaming", compose_streaming)
+    monkeypatch.setattr(stack, "compose", compose)
     monkeypatch.setattr(stack, "wait_for_backend", lambda **k: None)
     monkeypatch.setattr(stack, "services_status", lambda install: [])
     monkeypatch.setattr(cameras, "_running_proxy_port", lambda: None)
     monkeypatch.setattr(autostart, "is_enabled", lambda: False)
-    return {"path": tmp_path, "calls": calls}
+    return {"path": tmp_path, "calls": calls, "captured": captured}
 
 
 def _run(command, *args, **kwargs):
@@ -378,3 +391,243 @@ def test_the_lifecycle_commands_are_mounted():
     for command in ("start", "stop", "restart", "status", "logs", "update"):
         assert f"  {command} " in listing, command
     assert "netcam" not in cli.main.commands
+
+
+# --- update: the new release checks the database first ----------------------
+
+
+REFUSAL = """CommandError: This database is at release 7.4, but its schema is not the one that release builds.
+Nothing was changed, and nothing was guessed. Every difference:
+    datasets_dataset.archive_id: unexpected column (integer)"""
+
+
+@pytest.fixture
+def quiet_update(monkeypatch):
+    monkeypatch.setattr(lifecycle, "write_env_file", lambda directory=None: None)
+    monkeypatch.setattr(
+        lifecycle,
+        "write_docker_compose_file",
+        lambda enabled_services, directory=None: None,
+    )
+    monkeypatch.setattr(
+        lifecycle,
+        "_resolve_optional_services",
+        lambda env_path, flags, compose_path=None: (set(), []),
+    )
+    monkeypatch.setattr(lifecycle, "offer_disks", lambda install: None)
+    monkeypatch.setattr(preflight.time, "sleep", lambda seconds: None)
+
+
+def _answers(monkeypatch, install, check, ready=(0,), db_running=True):
+    """compose answering the database probe with `ready` in turn, and the check with `check`."""
+    probes = list(ready)
+
+    def compose(_, *args, timeout=None):
+        install["captured"].append(tuple(args))
+        if args[0] == "ps":
+            return subprocess.CompletedProcess(
+                list(args), 0, "f00d\n" if db_running else "", ""
+            )
+        if args[0] == "exec":
+            return subprocess.CompletedProcess(
+                list(args), probes.pop(0) if len(probes) > 1 else probes[0], "", ""
+            )
+        if args[0] == "run":
+            return check
+        return subprocess.CompletedProcess(list(args), 0, "", "")
+
+    monkeypatch.setattr(stack, "compose", compose)
+
+
+def test_an_accepted_database_is_checked_after_the_pull_and_before_the_restart(
+    install, quiet_update
+):
+    result = CliRunner().invoke(lifecycle.update, [])
+    assert result.exit_code == 0, result.output
+    assert install["calls"] == [("pull",), ("up", "-d", "--remove-orphans")]
+    run = next(args for args in install["captured"] if args[0] == "run")
+    assert run == (
+        "run",
+        "--rm",
+        "--no-deps",
+        "-T",
+        "--entrypoint",
+        "python3",
+        "backend",
+        "manage.py",
+        "rebaseline_migrations",
+        "--check",
+    )
+    assert "357 rows would be replaced by 50" in result.output
+
+
+def test_a_refusal_stops_the_update_before_anything_restarts(
+    install, quiet_update, monkeypatch
+):
+    _answers(monkeypatch, install, subprocess.CompletedProcess([], 1, "", REFUSAL))
+    result = CliRunner().invoke(lifecycle.update, [])
+    assert result.exit_code == 1
+    assert install["calls"] == [("pull",)]
+    assert "Arcsecond keeps running as" in result.output
+    reports = list(install["path"].glob("update-check-*.txt"))
+    assert len(reports) == 1
+    assert "archive_id: unexpected column" in reports[0].read_text()
+    assert str(reports[0]) in result.output
+    # The downloaded images must not start at the next `arcsecond start`.
+    env = (install["path"] / ".env").read_text()
+    assert "ARCSECOND_API_IMAGE=ghcr.io/arcsecond-io/arcsecond-api:7.4.1" in env
+    assert "ARCSECOND_WEB_IMAGE=ghcr.io/arcsecond-io/arcsecond-web:7.4.1" in env
+    assert "HOSTED_FRONTEND_HOST=" in env
+    assert "Remove them" in result.output
+
+
+def test_a_refusal_leaves_images_the_operator_chose(install, quiet_update, monkeypatch):
+    (install["path"] / ".env").write_text(
+        "ARCSECOND_API_IMAGE=arcsecond-api:latest\nARCSECOND_WEB_IMAGE=\n"
+    )
+    _answers(monkeypatch, install, subprocess.CompletedProcess([], 1, "", REFUSAL))
+    result = CliRunner().invoke(lifecycle.update, [])
+    assert result.exit_code == 1
+    assert (
+        install["path"] / ".env"
+    ).read_text() == "ARCSECOND_API_IMAGE=arcsecond-api:latest\nARCSECOND_WEB_IMAGE=\n"
+    assert "left" in result.output and "ARCSECOND_API_IMAGE" in result.output
+
+
+def test_an_empty_pin_is_filled_in_place(install, quiet_update, monkeypatch):
+    (install["path"] / ".env").write_text(
+        "ARCSECOND_API_IMAGE=\nARCSECOND_WEB_IMAGE=\nOTHER=1\n"
+    )
+    _answers(monkeypatch, install, subprocess.CompletedProcess([], 1, "", REFUSAL))
+    CliRunner().invoke(lifecycle.update, [])
+    assert (install["path"] / ".env").read_text() == (
+        "ARCSECOND_API_IMAGE=ghcr.io/arcsecond-io/arcsecond-api:7.4.1\n"
+        "ARCSECOND_WEB_IMAGE=ghcr.io/arcsecond-io/arcsecond-web:7.4.1\nOTHER=1\n"
+    )
+
+
+BEHIND_REFUSAL = """CommandError: This database has not reached release 7.4, which must come first.
+Nothing was changed. On a self-hosted install, add these lines to .env:
+
+Migrations not applied:
+    targets.0012_one_target_per_owner_and_name"""
+
+
+def test_an_install_behind_is_told_to_go_through_the_previous_release(
+    install, quiet_update, monkeypatch
+):
+    _answers(
+        monkeypatch, install, subprocess.CompletedProcess([], 1, "", BEHIND_REFUSAL)
+    )
+    result = CliRunner().invoke(lifecycle.update, [])
+    assert result.exit_code == 1
+    assert install["calls"] == [("pull",)]
+    env = (install["path"] / ".env").read_text()
+    assert "ARCSECOND_API_IMAGE=ghcr.io/arcsecond-io/arcsecond-api:7.4.1" in env
+    assert "ARCSECOND_WEB_IMAGE=ghcr.io/arcsecond-io/arcsecond-web:7.4.1" in env
+    output = " ".join(result.output.split())
+    assert "must go through release 7.4.1 before this one" in output
+    assert "1. Run `arcsecond update` now" in output
+    assert "3. Run `arcsecond update` again" in output
+    # Nothing for Arcsecond to look at: the report stays, unasked for.
+    assert "no need to send it" in output
+    assert "Please send" not in output
+    assert len(list(install["path"].glob("update-check-*.txt"))) == 1
+
+
+def test_an_install_behind_with_its_own_images_gets_the_lines_to_set(
+    install, quiet_update, monkeypatch
+):
+    (install["path"] / ".env").write_text("ARCSECOND_API_IMAGE=arcsecond-api:latest\n")
+    _answers(
+        monkeypatch, install, subprocess.CompletedProcess([], 1, "", BEHIND_REFUSAL)
+    )
+    result = CliRunner().invoke(lifecycle.update, [])
+    assert result.exit_code == 1
+    assert (
+        install["path"] / ".env"
+    ).read_text() == "ARCSECOND_API_IMAGE=arcsecond-api:latest\n"
+    output = " ".join(result.output.split())
+    assert "ARCSECOND_API_IMAGE=ghcr.io/arcsecond-io/arcsecond-api:7.4.1" in output
+    assert "put your own images back" in output
+    assert "Please send" not in output
+
+
+def test_drift_still_asks_for_the_report(install, quiet_update, monkeypatch):
+    _answers(monkeypatch, install, subprocess.CompletedProcess([], 1, "", REFUSAL))
+    result = CliRunner().invoke(lifecycle.update, [])
+    assert "Please send that file to Arcsecond" in result.output
+    assert "must go through" not in result.output
+
+
+def test_an_image_without_the_check_updates_as_before(
+    install, quiet_update, monkeypatch
+):
+    unknown = subprocess.CompletedProcess(
+        [], 1, "", "Unknown command: 'rebaseline_migrations'\nType 'manage.py help'"
+    )
+    _answers(monkeypatch, install, unknown)
+    result = CliRunner().invoke(lifecycle.update, [])
+    assert result.exit_code == 0, result.output
+    assert install["calls"] == [("pull",), ("up", "-d", "--remove-orphans")]
+    assert not list(install["path"].glob("update-check-*.txt"))
+    assert "IMAGE" not in (install["path"] / ".env").read_text()
+
+
+def test_any_other_failure_of_the_check_also_stops_the_update(
+    install, quiet_update, monkeypatch
+):
+    crash = subprocess.CompletedProcess(
+        [], 1, "", "Traceback ...\nOperationalError: could not connect"
+    )
+    _answers(monkeypatch, install, crash)
+    result = CliRunner().invoke(lifecycle.update, [])
+    assert result.exit_code == 1
+    assert install["calls"] == [("pull",)]
+    assert list(install["path"].glob("update-check-*.txt"))
+
+
+def test_a_database_still_starting_is_waited_for(install, quiet_update, monkeypatch):
+    empty = subprocess.CompletedProcess(
+        [], 0, "Empty database: nothing to rebaseline.\n", ""
+    )
+    _answers(monkeypatch, install, empty, ready=(2, 2, 0))
+    result = CliRunner().invoke(lifecycle.update, [])
+    assert result.exit_code == 0, result.output
+    assert [args[0] for args in install["captured"]].count("exec") == 3
+
+
+def test_a_database_that_never_answers_stops_the_update(
+    install, quiet_update, monkeypatch
+):
+    _answers(
+        monkeypatch, install, subprocess.CompletedProcess([], 0, "", ""), ready=(2,)
+    )
+    monkeypatch.setattr(preflight, "DB_READY_TIMEOUT", 0)
+    result = CliRunner().invoke(lifecycle.update, [])
+    assert result.exit_code == 1
+    assert "did not answer" in result.output
+    assert install["calls"] == [("pull",)]
+    assert "arcsecond-api:7.4.1" in (install["path"] / ".env").read_text()
+
+
+def test_a_stopped_installation_is_left_stopped_when_the_update_stops(
+    install, quiet_update, monkeypatch
+):
+    _answers(
+        monkeypatch,
+        install,
+        subprocess.CompletedProcess([], 1, "", REFUSAL),
+        db_running=False,
+    )
+    result = CliRunner().invoke(lifecycle.update, [])
+    assert result.exit_code == 1
+    assert install["captured"][-1] == ("stop", "db")
+
+
+def test_a_running_database_is_left_running_when_the_update_stops(
+    install, quiet_update, monkeypatch
+):
+    _answers(monkeypatch, install, subprocess.CompletedProcess([], 1, "", REFUSAL))
+    CliRunner().invoke(lifecycle.update, [])
+    assert ("stop", "db") not in install["captured"]
