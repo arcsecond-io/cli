@@ -377,7 +377,10 @@ def test_update_brings_a_3_20_installation_to_the_packaged_compose_file(
     assert (path / "docker-compose.yml").read_text(
         encoding="utf-8"
     ) == local.packaged_compose_text()
-    assert "alerts:yes" in (path / ".env").read_text(encoding="utf-8")
+    env = (path / ".env").read_text(encoding="utf-8")
+    assert "alerts:yes" in env
+    # Retired, not removed: an older release's key stays put.
+    assert "AGENT_JWT_SIGNING_KEY=g" in env
     assert list(path.glob("docker-compose.backup-*.yml"))
 
 

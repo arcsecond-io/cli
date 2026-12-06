@@ -51,7 +51,8 @@ def test_write_env_file_includes_jwt_signing_keys(tmp_path, monkeypatch):
     env_contents = (Path(tmp_path) / ".env").read_text(encoding="utf-8")
     assert "SECRET_KEY=test-secret" in env_contents
     assert "AUTH_JWT_SIGNING_KEY=test-secret" in env_contents
-    assert "AGENT_JWT_SIGNING_KEY=test-secret" in env_contents
+    # Read by no backend since 7.7 (the agents app is gone): not written.
+    assert "AGENT_JWT_SIGNING_KEY" not in env_contents
     assert "FIELD_ENCRYPTION_KEY=test-encryption" in env_contents
     assert 'SHARED_DATA_PATH="/tmp/shared-data"' in env_contents
     # Fresh installs get a per-install random password, never the historical default.
@@ -107,6 +108,7 @@ def test_write_env_file_preserves_existing_values_and_adds_missing(
         "\n".join(
             [
                 "SECRET_KEY=existing-secret",
+                "AGENT_JWT_SIGNING_KEY=retired-but-kept",
                 "POSTGRES_USER=existing-user",
                 "POSTGRES_PASSWORD=existing-pg-password",
                 "",
@@ -124,7 +126,9 @@ def test_write_env_file_preserves_existing_values_and_adds_missing(
     assert "POSTGRES_PASSWORD=existing-pg-password" in env_contents
     assert "POSTGRES_PASSWORD=freshly-generated-but-unused" not in env_contents
     assert "AUTH_JWT_SIGNING_KEY=generated-secret" in env_contents
-    assert "AGENT_JWT_SIGNING_KEY=generated-secret" in env_contents
+    # A key the CLI no longer writes stays where an older release put it.
+    assert "AGENT_JWT_SIGNING_KEY=retired-but-kept" in env_contents
+    assert "AGENT_JWT_SIGNING_KEY=generated-secret" not in env_contents
     assert "FIELD_ENCRYPTION_KEY=generated-encryption" in env_contents
     assert 'SHARED_DATA_PATH="/tmp/generated-shared"' in env_contents
     assert "POSTGRES_DB=arcsecond_docker" in env_contents

@@ -103,7 +103,6 @@ def prompt_shared_data_path() -> str:
 REQUIRED_ENV_PROVIDERS = {
     "SECRET_KEY": lambda: _get_random_secret_key(),
     "AUTH_JWT_SIGNING_KEY": lambda: _get_random_secret_key(),
-    "AGENT_JWT_SIGNING_KEY": lambda: _get_random_secret_key(),
     "FIELD_ENCRYPTION_KEY": lambda: _get_encryption_key(),
     "SHARED_DATA_PATH": lambda: prompt_shared_data_path(),
     "POSTGRES_USER": lambda: POSTGRES_USER,
@@ -147,7 +146,6 @@ def write_env_file(directory=None):
     ordered_required_keys = [
         "SECRET_KEY",
         "AUTH_JWT_SIGNING_KEY",
-        "AGENT_JWT_SIGNING_KEY",
         "FIELD_ENCRYPTION_KEY",
         "SHARED_DATA_PATH",
         "POSTGRES_USER",

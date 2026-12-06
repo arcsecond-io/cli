@@ -205,10 +205,6 @@ ENV_KEYS: Dict[str, tuple] = {
         SETUP,
         "Signs the access tokens of the web interface and the CLI. Changing it logs everyone out.",
     ),
-    "AGENT_JWT_SIGNING_KEY": (
-        SETUP,
-        "Signs the tokens of the equipment agents talking to the Control Room.",
-    ),
     "FIELD_ENCRYPTION_KEY": (
         SETUP,
         "Encrypts sensitive fields in the database — external-storage credentials among them. "

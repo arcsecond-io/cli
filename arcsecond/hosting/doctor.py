@@ -71,7 +71,7 @@ FIREWALL_FIX = (
     f'New-NetFirewallRule -DisplayName "{FIREWALL_RULE_NAME}" -Direction Inbound '
     f"-Protocol TCP -LocalPort {stack.WEB_PORT} -Profile Private -Action Allow"
 )
-SECRET_KEYS = ("SECRET_KEY", "AUTH_JWT_SIGNING_KEY", "AGENT_JWT_SIGNING_KEY")
+SECRET_KEYS = ("SECRET_KEY", "AUTH_JWT_SIGNING_KEY")
 HTTP_TIMEOUT = 4.0
 POWERSHELL_TIMEOUT = 30.0
 

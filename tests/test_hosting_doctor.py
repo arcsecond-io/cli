@@ -289,6 +289,21 @@ def test_env_file_checks(install):
     )
 
 
+def test_the_retired_agent_key_is_neither_required_nor_checked(install):
+    """AGENT_JWT_SIGNING_KEY is read by no backend since 7.7. An install
+    without it is complete; one that still holds it, '$' and all, is fine."""
+    env = install.path / ".env"
+    assert "AGENT_JWT_SIGNING_KEY" not in env.read_text()
+    findings = _by_key(check.check_env_file(install))
+    assert findings["env.keys"].status == check.OK
+    assert "env.secrets" not in findings
+
+    env.write_text(env.read_text() + "AGENT_JWT_SIGNING_KEY=old$key\n")
+    findings = _by_key(check.check_env_file(install))
+    assert findings["env.keys"].status == check.OK
+    assert "env.secrets" not in findings
+
+
 def test_docker_unavailable_stops_the_container_checks(install, monkeypatch):
     def down():
         raise ArcsecondError(stack.DOCKER_NOT_RUNNING)
